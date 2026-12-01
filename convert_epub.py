@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 # ============================================================
-# Version: 1.0.6
+# Version: 1.1.0
 # ============================================================
 """
 EPUB 簡轉繁核心轉換與完整性驗證工具
@@ -65,7 +65,7 @@ import posixpath
 from urllib.parse import unquote, urlparse, quote
 
 # 對照 run.ps1 視窗標題的版本號，確認三個檔案抓到的是同一批
-SCRIPT_VERSION = '1.0.6'
+SCRIPT_VERSION = '1.1.0'
 
 try:
     from opencc import OpenCC
@@ -73,7 +73,6 @@ except ImportError:
     OpenCC = None
 
 KANA_THRESHOLD = 0.15
-CONVERT_EXTS = ('.html', '.xhtml', '.htm', '.ncx', '.txt', '.opf', '.css')
 SKIP_SCHEMES = ('http', 'https', 'mailto', 'tel', 'data')
 
 HREF_SRC_PATTERN = re.compile(r'\b(?:href|src)\s*=\s*"([^"]*)"', re.IGNORECASE)
@@ -89,7 +88,30 @@ ROOTFILE_PATTERN = re.compile(r'<rootfile\b[^>]*\bfull-path="([^"]+)"', re.IGNOR
 KANA_PATTERN = re.compile(r'[\u3040-\u30FF]')
 HAN_PATTERN = re.compile(r'[\u4E00-\u9FFF]')
 
-TEXT_SCAN_EXTS = ('.xhtml', '.html', '.htm', '.ncx', '.css')
+HTML_EXTS = ('.xhtml', '.html', '.htm')
+
+# ---------- 依 manifest 的 media-type 判斷檔案類型（v1.1.0） ----------
+# 以前只看副檔名。有些書的正文檔沒有副檔名（例如 OEBPS/Text/par1_1_1，OPF 標
+# media-type="application/xhtml+xml"），整本正文被當成二進位資源原樣複製：
+# 只有 OPF／目錄／CSS 變繁體，正文全是簡體，而且不報任何錯。
+# 改成 manifest 列到的檔案以 media-type 為準，沒列到的才退回看副檔名。
+# 轉換、日文偵測、完整性檢查三處都經過 entry_kind()，新增功能時不會又漏一處。
+ATTR_MEDIA_TYPE_PATTERN = re.compile(r'\bmedia-type="([^"]*)"', re.IGNORECASE)
+MEDIA_TYPE_KINDS = {
+    'application/xhtml+xml': 'html',
+    'text/html': 'html',
+    'application/x-dtbncx+xml': 'ncx',
+    'text/css': 'css',
+    'text/plain': 'txt',
+    'application/oebps-package+xml': 'opf',
+}
+EXT_KINDS = (
+    (HTML_EXTS, 'html'), (('.ncx',), 'ncx'), (('.css',), 'css'),
+    (('.txt',), 'txt'), (('.opf',), 'opf'),
+)
+KIND_CONVERT = {'html', 'ncx', 'css', 'txt', 'opf'}
+KIND_SCAN = {'html', 'ncx', 'css'}
+KIND_KANA = {'html', 'txt'}
 
 
 class EpubSourceError(Exception):
@@ -257,6 +279,45 @@ def parse_manifest(opf_content):
     return manifest
 
 
+def manifest_kinds(zf):
+    """回傳 {zip 內路徑: 類型}，只含 manifest 有列、且 media-type 是文字類的檔案。
+    讀不到 container／OPF 時回傳空 dict，呼叫端自然退回只看副檔名。"""
+    kinds = {}
+    try:
+        names = set(zf.namelist())
+        if 'META-INF/container.xml' not in names:
+            return kinds
+        container = zf.read('META-INF/container.xml').decode('utf-8', errors='replace')
+        for opf_path in ROOTFILE_PATTERN.findall(container):
+            if opf_path not in names:
+                continue
+            opf_dir = posixpath.dirname(opf_path)
+            opf_content = zf.read(opf_path).decode('utf-8', errors='replace')
+            for tag in MANIFEST_ITEM_TAG_PATTERN.findall(opf_content):
+                href_match = ATTR_HREF_PATTERN.search(tag)
+                mt_match = ATTR_MEDIA_TYPE_PATTERN.search(tag)
+                if not (href_match and mt_match):
+                    continue
+                kind = MEDIA_TYPE_KINDS.get(mt_match.group(1).strip().lower())
+                resolved = resolve_ref(opf_dir, href_match.group(1))
+                if kind and resolved:
+                    kinds[resolved] = kind
+    except Exception:
+        return {}
+    return kinds
+
+
+def entry_kind(name, kinds):
+    """manifest 有標文字類 media-type 就用它；否則看副檔名；都不是回傳 None（當二進位檔）。"""
+    if name in kinds:
+        return kinds[name]
+    low = name.lower()
+    for exts, kind in EXT_KINDS:
+        if low.endswith(exts):
+            return kind
+    return None
+
+
 def check_integrity(zf):
     """驗證 epub 內部連結完整性。
 
@@ -307,8 +368,9 @@ def check_integrity(zf):
 
     # 逐一檢查所有文字類內容檔內部的 href / src / url()
     # 這些都歸類為非致命：缺圖、失效目錄連結不影響整本書能不能讀
+    kinds = manifest_kinds(zf)
     for name in names:
-        if not name.lower().endswith(TEXT_SCAN_EXTS):
+        if entry_kind(name, kinds) not in KIND_SCAN:
             continue
         try:
             content = zf.read(name).decode('utf-8', errors='replace')
@@ -318,7 +380,7 @@ def check_integrity(zf):
 
         refs = list(HREF_SRC_PATTERN.findall(content))
         refs += NCX_SRC_PATTERN.findall(content)
-        if name.lower().endswith('.css'):
+        if entry_kind(name, kinds) == 'css':
             refs += URL_FUNC_PATTERN.findall(content)
 
         for ref in refs:
@@ -429,12 +491,80 @@ def describe_open_error(message):
     return [message or '不是合法的 zip / epub 檔案（可能已損毀）']
 
 
+# ---------- 行內像素字級改成相對字級（v1.1.0） ----------
+# 有些書每一段都寫 <span style="font-size:16px">。行內樣式優先於閱讀器的樣式表，
+# 像素又是絕對值，閱讀器調字級完全沒效。這裡把行內的 font-size: Npx 換成 em。
+# 為什麼用 em 而不是 rem：舊款 Kindle（KF8）不一定支援 rem。
+# em 是相對「父元素」，巢狀時會連乘（22px 的段落裡再包 16px 的 span，
+# 直接寫 1em 會變成 22px），所以這裡走一遍標籤、記住每一層的實際像素，
+# 子元素用「自己的像素 ÷ 最近一層有寫像素字級的祖先」換算；最外層以 16px 為 1em。
+# 祖先的字級寫成非像素（em、%、small…）時不知道絕對大小，子元素保留原樣不換，
+# 寧可那一處不能縮放，也不要算錯大小。只改 style 屬性，不碰 <style> 區塊與 CSS 檔。
+BASE_FONT_PX = 16.0
+HTML_TAG_PATTERN = re.compile(r'<(/?)([A-Za-z][\w:.-]*)((?:[^>"\']|"[^"]*"|\'[^\']*\')*?)(/?)>')
+STYLE_ATTR_PATTERN = re.compile(r'(\bstyle\s*=\s*)(["\'])(.*?)\2', re.IGNORECASE | re.DOTALL)
+FONT_SIZE_DECL_PATTERN = re.compile(r'(font-size\s*:\s*)([^;]+)', re.IGNORECASE)
+PX_VALUE_PATTERN = re.compile(r'^\s*(\d+(?:\.\d+)?)px\s*(!important)?\s*$', re.IGNORECASE)
+VOID_TAGS = {'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link',
+             'meta', 'param', 'source', 'track', 'wbr'}
+UNKNOWN_PX = None  # 堆疊裡代表「這一層字級不是像素，不知道絕對大小」
+
+
+def _fmt_em(value):
+    text = f'{value:.4f}'.rstrip('0').rstrip('.')
+    return (text or '0') + 'em'
+
+
+def fix_inline_px_font_size(text):
+    """回傳 (新文字, 改了幾處)。標籤不成對時堆疊照樣運作（多的結束標籤忽略）。"""
+    stack = []  # 每個未關閉元素的實際像素字級；繼承自父層的就沿用父層的值
+    out = []
+    pos = 0
+    count = 0
+    for m in HTML_TAG_PATTERN.finditer(text):
+        closing, tag, attrs, self_close = m.group(1), m.group(2).lower(), m.group(3), m.group(4)
+        if closing:
+            if stack:
+                stack.pop()
+            continue
+        parent_px = stack[-1] if stack else BASE_FONT_PX
+        own_px = parent_px
+        new_attrs = attrs
+        style_m = STYLE_ATTR_PATTERN.search(attrs)
+        if style_m:
+            fs_m = FONT_SIZE_DECL_PATTERN.search(style_m.group(3))
+            if fs_m:
+                px_m = PX_VALUE_PATTERN.match(fs_m.group(2))
+                if not px_m:
+                    own_px = UNKNOWN_PX
+                elif parent_px is UNKNOWN_PX:
+                    own_px = UNKNOWN_PX  # 父層大小不明，不換，避免算錯
+                else:
+                    own_px = float(px_m.group(1))
+                    em = _fmt_em(own_px / parent_px)
+                    if px_m.group(2):
+                        em += ' !important'
+                    style = style_m.group(3)
+                    style = style[:fs_m.start(2)] + em + style[fs_m.end(2):]
+                    new_attrs = (attrs[:style_m.start(3)] + style + attrs[style_m.end(3):])
+                    count += 1
+        if new_attrs is not attrs:
+            out.append(text[pos:m.start(3)])
+            out.append(new_attrs)
+            pos = m.end(3)
+        if not self_close and tag not in VOID_TAGS:
+            stack.append(own_px)
+    out.append(text[pos:])
+    return ''.join(out), count
+
+
 def compute_kana_density(zf):
     """整本書層級的日文假名密度 = 假名字元數 / (假名 + 漢字字元數)。"""
     kana = 0
     han = 0
+    kinds = manifest_kinds(zf)
     for name in zf.namelist():
-        if not name.lower().endswith(('.xhtml', '.html', '.htm', '.txt')):
+        if entry_kind(name, kinds) not in KIND_KANA:
             continue
         try:
             text = zf.read(name).decode('utf-8', errors='ignore')
@@ -467,6 +597,8 @@ def convert_epub(input_path, output_path, cc_config='s2twp'):
                      'reason': f'偵測為日文為主內容（假名密度 {density:.1%} > 門檻 {KANA_THRESHOLD:.0%}），跳過轉換'}
 
         converter = OpenCC(cc_config)
+        kinds = manifest_kinds(zf)
+        fontsize_fixed = 0
 
         # 第一階段：算出每個 zip entry 轉換後的新檔名。
         # 檔名跟內文共用同一個轉換器，兩者天生同步，不需要額外對照表。
@@ -507,10 +639,14 @@ def convert_epub(input_path, output_path, cc_config='s2twp'):
 
                     text = ROOTFILE_PATTERN.sub(_sub_rootfile, text)
                     data = text.encode('utf-8')
-                elif item.filename.lower().endswith(CONVERT_EXTS):
+                elif entry_kind(item.filename, kinds) in KIND_CONVERT:
                     try:
                         text = data.decode('utf-8')
-                        data = convert_encoded_refs(converter.convert(text), converter).encode('utf-8')
+                        text = convert_encoded_refs(converter.convert(text), converter)
+                        if entry_kind(item.filename, kinds) == 'html':
+                            text, n = fix_inline_px_font_size(text)
+                            fontsize_fixed += n
+                        data = text.encode('utf-8')
                     except UnicodeDecodeError:
                         pass  # 解不了就當二進位檔原樣保留，不要讓整批失敗
 
@@ -564,8 +700,13 @@ def convert_epub(input_path, output_path, cc_config='s2twp'):
         # 來源 zip 目錄索引損毀（內容完整、CRC 全數核對通過），已在重寫時修好；
         # 由呼叫端（run.ps1）決定怎麼顯示，這裡只回報事實
         result['repaired'] = True
+    notes = []
+    if fontsize_fixed:
+        notes.append(f'{fontsize_fixed} 處寫死的像素字級已改成相對字級，閱讀器可調整字的大小')
     if pre_nonfatal:
-        result['note'] = f'來源本身有 {len(pre_nonfatal)} 處非致命的失效參照（不影響閱讀，已原樣保留）'
+        notes.append(f'來源本身有 {len(pre_nonfatal)} 處非致命的失效參照（不影響閱讀，已原樣保留）')
+    if notes:
+        result['note'] = '；'.join(notes)
     return result
 
 
